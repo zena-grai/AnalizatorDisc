@@ -819,12 +819,22 @@ function Start-Scan([string]$root) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
 
     while ($stack.Count -gt 0) {
+        if ($script:cancel -or $form.IsDisposed) { break }
         $path = $stack.Pop()
         $order.Add($path)
-        $sum = 0L; $cnt = 0L
+        $sum = 0L; $cnt = 0L; $enumerated = 0L
         $kids = New-Object System.Collections.Generic.List[string]
         try {
             foreach ($item in ([IO.DirectoryInfo]$path).EnumerateFileSystemInfos()) {
+                $enumerated++
+                # Проверяем отмену и обновляем интерфейс даже внутри одной очень большой папки.
+                if ($enumerated % 500 -eq 0) {
+                    Set-Empty $G.Search "Сканирую $root" `
+                        ('Папок: {0:N0}   ·   файлов: {1:N0}   ·   в текущей папке: {2:N0}   ·   {3:N0} сек' -f $order.Count, $nFiles, $enumerated, $sw.Elapsed.TotalSeconds) `
+                        $path
+                    [System.Windows.Forms.Application]::DoEvents()
+                    if ($script:cancel -or $form.IsDisposed) { break }
+                }
                 $attr = $item.Attributes
                 if ($attr -band [IO.FileAttributes]::Directory) {
                     if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }   # ссылки не считаем дважды
@@ -846,6 +856,8 @@ function Start-Scan([string]$root) {
         $own[$path] = $sum; $total[$path] = $sum; $files[$path] = $cnt
         $children[$path] = $kids
         $nFiles += $cnt; $scanned += $sum
+
+        if ($script:cancel -or $form.IsDisposed) { break }
 
         if ($order.Count % 300 -eq 0) {
             Set-Empty $G.Search "Сканирую $root" `
@@ -1326,11 +1338,23 @@ function Apply-Update {
         Start-Process $RepoUrl
         return
     }
+    $tempPath = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.DiskAnalyzer.update.{0}.tmp' -f [Guid]::NewGuid().ToString('N'))
+    $backupPath = Join-Path $env:TEMP ('DiskAnalyzer.backup.{0:yyyyMMdd-HHmmss}.bat' -f (Get-Date))
     try {
-        Copy-Item -LiteralPath $path -Destination (Join-Path $env:TEMP 'DiskAnalyzer.backup.bat') -Force
-        [IO.File]::WriteAllBytes($path, $u.Bytes)
+        # Сначала проверяем временный файл, не затрагивая рабочую копию.
+        [IO.File]::WriteAllBytes($tempPath, $u.Bytes)
+        $verifiedVersion = Read-RemoteVersion ([IO.File]::ReadAllBytes($tempPath))
+        if (-not $verifiedVersion -or $verifiedVersion -ne $u.Version) {
+            throw 'Проверка скачанного файла не пройдена: версия или заголовок не совпадают.'
+        }
+        Copy-Item -LiteralPath $path -Destination $backupPath -Force
+        # File.Replace выполняет замену в пределах одного тома и оставляет резервную копию.
+        [IO.File]::Replace($tempPath, $path, $null, $true)
     } catch {
-        Show-Message "Не получилось записать файл:`n$($_.Exception.Message)" 'Обновление' 'error' | Out-Null
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        Show-Message "Не получилось безопасно установить обновление:`n$($_.Exception.Message)`n`nИсходный файл сохранён." 'Обновление' 'error' | Out-Null
         return
     }
     Start-App $false
