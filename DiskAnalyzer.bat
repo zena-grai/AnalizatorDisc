@@ -999,7 +999,7 @@ $script:scanWorker = {
         [pscustomobject]@{
             Root = $root; Own = $own; Total = $total; Files = $files
             ParentOf = $parentOf; Children = $children; Big = $big
-            Duplicates = @($duplicates.ToArray()); DuplicatesScanned = [bool]$findDuplicates
+            Duplicates = @($duplicates.ToArray()); DuplicatesScanned = [bool]($findDuplicates -and -not $state.Cancel)
             Current = $root; Scanned = $scanned; Partial = [bool]$state.Cancel
             FolderCount = $order.Count; FileCount = $nFiles
             Denied = $denied; HardLinksSkipped = $hardLinksSkipped; Elapsed = $sw.Elapsed.TotalSeconds
