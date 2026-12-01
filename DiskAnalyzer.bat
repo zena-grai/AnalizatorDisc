@@ -1430,8 +1430,13 @@ function Fill-Tips($S) {
 
 function Go-Up {
     $S = Get-Current
-    if ($script:scanning -or -not $S -or $script:view -ne 'folders' -or $S.Current -eq $S.Root) { return }
+    if ($script:scanning -or -not $S -or $script:view -notin @('folders','treemap') -or $S.Current -eq $S.Root) { return }
     $from = $S.Current
+    if ($script:view -eq 'treemap') {
+        $S.Current = $S.ParentOf[$from]
+        Show-Treemap $S
+        return
+    }
     Show-Folder $S.ParentOf[$from]
     foreach ($it in $lvFolders.Items) {
         if ($it.Tag.Path -eq $from) { $it.Selected = $true; $it.Focused = $true; $it.EnsureVisible(); break }
