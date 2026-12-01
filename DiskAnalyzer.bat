@@ -13,7 +13,7 @@ exit /b
 
 # При каждом изменении, которое заливается на GitHub, увеличивай версию:
 # по ней программа понимает, что пора обновиться.
-$AppVersion = '1.3.4'
+$AppVersion = '1.3.5'
 $RepoUrl    = 'https://github.com/zena-grai/AnalizatorDisc'
 $RawUrl     = 'https://raw.githubusercontent.com/zena-grai/AnalizatorDisc/main/DiskAnalyzer.bat'
 
@@ -44,6 +44,36 @@ public static class Native {
     }
     public static void DarkScroll(IntPtr h) { try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch {} }
     public static void Cue(IntPtr h, string text) { try { SendMessage(h, 0x1501, (IntPtr)1, text); } catch {} }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr handle, out BY_HANDLE_FILE_INFORMATION info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    public static string FileId(string path) {
+        IntPtr h = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return null;
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info)) return null;
+            return info.VolumeSerialNumber.ToString("X8") + ":" +
+                   info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+        } finally { CloseHandle(h); }
+    }
 }
 
 public class DarkListView : ListView {
@@ -160,8 +190,19 @@ function New-Dict([string]$valueType) {
     return ,$d    # запятая не даёт PowerShell превратить пустой словарь в $null
 }
 
+function Write-AppLog([string]$message, [string]$level = 'ERROR') {
+    try {
+        $dir = Join-Path $env:LOCALAPPDATA 'AnalizatorDisc\logs'
+        if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        $file = Join-Path $dir ('AnalizatorDisc-{0:yyyy-MM-dd}.log' -f (Get-Date))
+        $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [{1}] {2}{3}' -f (Get-Date), $level, $message, [Environment]::NewLine
+        [IO.File]::AppendAllText($file, $line, (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+}
 function Show-Error($err) {
-    Show-Message "$($err.Exception.Message)`n`nСтрока: $($err.InvocationInfo.ScriptLineNumber)" 'Что-то пошло не так' 'error'
+    $details = $err.Exception.Message + [Environment]::NewLine + 'Строка: ' + $err.InvocationInfo.ScriptLineNumber
+    Write-AppLog ("UI error: " + $err.ToString() + [Environment]::NewLine + $details)
+    Show-Message "$details" 'Что-то пошло не так' 'error'
 }
 
 function Open-InExplorer([string]$path, [switch]$Select) {
@@ -805,6 +846,8 @@ $script:scanWorker = {
         $children = New-ScanDict 'object'
         $order = New-Object System.Collections.Generic.List[string]
         $big = New-Object System.Collections.Generic.List[object]
+        $seenFileIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $hardLinksSkipped = 0L
         $stack = New-Object System.Collections.Generic.Stack[string]
         $stack.Push($root)
         $nFiles = 0L; $scanned = 0L; $denied = 0
@@ -829,7 +872,15 @@ $script:scanWorker = {
                     else {
                         if (([int]$attr -band 0x00401000) -ne 0) { continue }
                         $len = $item.Length
-                        $sum += $len; $cnt++
+                        $cnt++
+                        if ('Native' -as [type]) {
+                            $fileId = [Native]::FileId($item.FullName)
+                            if ($fileId -and -not $seenFileIds.Add($fileId)) {
+                                $hardLinksSkipped++
+                                continue
+                            }
+                        }
+                        $sum += $len
                         if ($len -ge 100MB) {
                             $big.Add([pscustomobject]@{ Path = $item.FullName; Size = $len; Date = $item.LastWriteTime })
                         }
@@ -854,6 +905,7 @@ $script:scanWorker = {
             $state.CurrentEntries = $enumerated
             $state.Elapsed = $sw.Elapsed.TotalSeconds
             $state.Denied = $denied
+            $state.HardLinksSkipped = $hardLinksSkipped
             if ($state.Cancel) { break }
         }
         for ($j = $order.Count - 1; $j -ge 1; $j--) {
@@ -869,7 +921,7 @@ $script:scanWorker = {
             ParentOf = $parentOf; Children = $children; Big = $big
             Current = $root; Scanned = $scanned; Partial = [bool]$state.Cancel
             FolderCount = $order.Count; FileCount = $nFiles
-            Denied = $denied; Elapsed = $sw.Elapsed.TotalSeconds
+            Denied = $denied; HardLinksSkipped = $hardLinksSkipped; Elapsed = $sw.Elapsed.TotalSeconds
         }
     }
     catch {
@@ -891,12 +943,13 @@ function Complete-Scan {
     $root = $script:scanRoot
     try {
         $output = @($script:scanPowerShell.EndInvoke($script:scanAsync))
-        if ($script:scanShared.Error) { throw $script:scanShared.Error }
+        if ($script:scanShared.Error) { Write-AppLog ('Background scan failed: ' + $script:scanShared.Error); throw $script:scanShared.Error }
         if ($output.Count -eq 0) { throw 'Фоновое сканирование не вернуло результат.' }
         $result = $output[$output.Count - 1]
         $script:results[$root] = $result
         $msg = 'Готово за {0:N0} сек  ·  {1:N0} файлов в {2:N0} папках  ·  всего {3}' -f $result.Elapsed, $result.FileCount, $result.FolderCount, (Fmt $result.Scanned)
         if ($result.Partial) { $msg = 'Остановлено, результаты неполные  ·  ' + $msg }
+        if ($result.HardLinksSkipped -gt 0) { $msg += "  ·  исключено повторных hard links: $($result.HardLinksSkipped)" }
         if ($result.Denied -gt 0) {
             $msg += "  ·  нет доступа к $($result.Denied) папкам"
             if (-not $script:isAdmin) { $msg += ' (чтобы видеть всё: шестерёнка → «Перезапустить от администратора»)' }
@@ -948,7 +1001,7 @@ function Start-Scan([string]$root) {
     $script:scanShared = [hashtable]::Synchronized(@{
         Cancel = $false; Status = 'Running'; Error = $null
         Folders = 0; Files = 0L; Bytes = 0L; CurrentPath = $root
-        CurrentEntries = 0L; Elapsed = 0.0; Denied = 0
+        CurrentEntries = 0L; Elapsed = 0.0; Denied = 0; HardLinksSkipped = 0L
     })
     Set-Busy $true
     $lb.Invalidate()
