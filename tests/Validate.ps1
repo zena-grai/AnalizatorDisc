@@ -17,8 +17,8 @@ if ($errors.Count -gt 0) {
     throw "PowerShell syntax validation failed: $details"
 }
 
-if (-not $source.Contains('$AppVersion = ''1.3.5''')) {
-    throw 'Expected application version 1.3.5 was not found.'
+if (-not $source.Contains('$AppVersion = ''1.3.6''')) {
+    throw 'Expected application version 1.3.6 was not found.'
 }
 
 $requiredFunctions = @('Start-Scan', 'Read-RemoteVersion', 'Apply-Update', 'Export-Report')
@@ -60,6 +60,16 @@ if (-not $source.Contains('HashSet[string]') -or -not $source.Contains('$hardLin
 }
 if (-not $source.Contains('AnalizatorDisc\logs') -or -not $source.Contains('function Write-AppLog')) {
     throw 'Application error logging is missing.'
+}
+
+if (-not $source.Contains('function Paint-Treemap') -or -not $source.Contains('function Show-Treemap')) {
+    throw 'Treemap visualization is missing.'
+}
+if (-not $source.Contains('function Fill-Duplicates') -or -not $source.Contains('SHA256]::Create()')) {
+    throw 'SHA-256 duplicate detection is missing.'
+}
+if (-not $source.Contains('DuplicatesScanned') -or -not $source.Contains('Start-Scan $script:sel -FindDuplicates')) {
+    throw 'Duplicate scan workflow is missing.'
 }
 
 
