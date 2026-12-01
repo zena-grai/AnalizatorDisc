@@ -13,7 +13,7 @@ exit /b
 
 # При каждом изменении, которое заливается на GitHub, увеличивай версию:
 # по ней программа понимает, что пора обновиться.
-$AppVersion = '1.3.5'
+$AppVersion = '1.3.6'
 $RepoUrl    = 'https://github.com/zena-grai/AnalizatorDisc'
 $RawUrl     = 'https://raw.githubusercontent.com/zena-grai/AnalizatorDisc/main/DiskAnalyzer.bat'
 
@@ -167,7 +167,8 @@ $TF_C = [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter,
 $script:results      = @{}       # путь -> результаты сканирования
 $script:extraFolders = New-Object System.Collections.Generic.List[string]
 $script:sel          = 'C:\'     # выбранный диск/папка
-$script:view         = 'folders' # folders | files | tips
+$script:view         = 'folders' # folders | files | tips | treemap
+$script:treemapHits  = @()
 $script:scanning     = $null
 $script:cancel       = $false
 $script:suppress     = $false
@@ -495,6 +496,23 @@ $lvFiles = New-DarkList @(
 $lvTips = New-DarkList @(
     @('Что это', 330, 'L', 'icon'), @('Размер', 100, 'R', 'size'), @('Что с этим делать', 500, 'L', 'dim'))
 
+$treemapPanel = New-Object System.Windows.Forms.Panel
+$treemapPanel.Dock = 'Fill'
+$treemapPanel.BackColor = $C.Bg
+$treemapPanel.add_Paint({ Paint-Treemap $_.Graphics })
+$treemapPanel.add_MouseDown({
+    foreach ($hit in $script:treemapHits) {
+        if ($hit.Rect.Contains($_.Location) -and $hit.Path) {
+            $txtSearch.Text = ''
+            $script:view = 'folders'
+            Show-Folder $hit.Path
+            Refresh-Main
+            break
+        }
+    }
+})
+$treemapPanel.add_Resize({ $this.Invalidate() })
+
 $tipsPanel = New-Object System.Windows.Forms.Panel
 $tipsPanel.Dock = 'Fill'; $tipsPanel.BackColor = $C.Bg
 $tipsPanel.Controls.Add($lvTips)
@@ -553,7 +571,7 @@ function Set-Empty([string]$glyph, [string]$title, [string]$l1, [string]$l2) {
     Center-Empty
 }
 
-$content.Controls.AddRange(@($lvFolders, $lvFiles, $tipsPanel, $emPanel))
+$content.Controls.AddRange(@($lvFolders, $lvFiles, $tipsPanel, $treemapPanel, $emPanel))
 
 # --- Верхняя панель ---
 $topbar = New-Object System.Windows.Forms.Panel
@@ -693,7 +711,8 @@ $i = 0
 foreach ($v in @(
         @('folders', $G.Folder, 'Папки'),
         @('files',   $G.File,   'Большие файлы'),
-        @('tips',    $G.Bulb,   'Советы по очистке'))) {
+        @('tips',    $G.Bulb,   'Советы по очистке'),
+        @('treemap', $G.Panel, 'Карта диска'))) {
     $ico = New-IconButton $rail $v[1] $v[2] 40
     $ico.Location = Pt (Px 6) ((Px 12) + $i * (Px 48))
     $ico.Name = $v[0]
@@ -1005,7 +1024,7 @@ function Start-Scan([string]$root) {
     })
     Set-Busy $true
     $lb.Invalidate()
-    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel)) { $cx.Visible = $false }
+    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $treemapPanel)) { $cx.Visible = $false }
     $emPanel.Visible = $true
     $lblCrumb.Text = $root
     $lblCrumbSub.Text = 'идёт сканирование в фоновом режиме…'
@@ -1035,7 +1054,7 @@ function Start-Scan([string]$root) {
 function Get-Current { if ($script:results.ContainsKey($script:sel)) { $script:results[$script:sel] } else { $null } }
 
 function Show-Only($ctrl) {
-    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $emPanel)) { $cx.Visible = ($cx -eq $ctrl) }
+    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $treemapPanel, $emPanel)) { $cx.Visible = ($cx -eq $ctrl) }
 }
 
 function Matches([string]$text) {
@@ -1065,7 +1084,66 @@ function Refresh-Main {
         'folders' { Show-Folder $S.Current }
         'files'   { Fill-BigFiles $S }
         'tips'    { Fill-Tips $S }
+        'treemap' { Show-Treemap $S }
     }
+}
+
+function Paint-Treemap($gfx) {
+    $gfx.Clear($C.Bg)
+    $script:treemapHits = @()
+    $S = Get-Current
+    if (-not $S) { return }
+    $path = $S.Current
+    if (-not $S.Total.ContainsKey($path)) { $path = $S.Root }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($kid in $S.Children[$path]) {
+        if ($S.Total.ContainsKey($kid) -and $S.Total[$kid] -gt 0) {
+            $items.Add([pscustomobject]@{ Name = [IO.Path]::GetFileName($kid); Path = $kid; Size = [double]$S.Total[$kid] })
+        }
+    }
+    if ($S.Own[$path] -gt 0) {
+        $items.Add([pscustomobject]@{ Name = 'Файлы в этой папке'; Path = $null; Size = [double]$S.Own[$path] })
+    }
+    $items = @($items | Sort-Object Size -Descending | Select-Object -First 40)
+    if (-not $items.Count) {
+        DT $gfx 'В этой папке нет данных для карты' $F.Empty (Rect (Px 20) (Px 20) ($treemapPanel.ClientSize.Width - (Px 40)) (Px 40)) $C.Sub $TF_L
+        return
+    }
+    $gap = Px 4
+    $x = Px 8
+    $y = Px 8
+    $w = [Math]::Max(1, $treemapPanel.ClientSize.Width - (Px 16))
+    $h = [Math]::Max(1, $treemapPanel.ClientSize.Height - (Px 16))
+    $sum = [double](($items | Measure-Object Size -Sum).Sum)
+    $palette = @($C.Accent, $C.Folder, $C.Green, $C.Orange, (Rgb 105 145 210), (Rgb 150 115 190), (Rgb 70 160 160), (Rgb 190 120 100))
+    $remainingW = $w
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $it = $items[$i]
+        $rw = if ($i -eq $items.Count - 1) { $remainingW } else { [Math]::Max((Px 34), [int][Math]::Floor($w * $it.Size / $sum)) }
+        $rw = [Math]::Min($rw, $remainingW)
+        if ($rw -lt 1) { continue }
+        $r = Rect $x $y ([Math]::Max(1, $rw - $gap)) ($h - $gap)
+        Fill-Round $gfx $palette[$i % $palette.Count] $r.X $r.Y $r.Width $r.Height (Px 7)
+        if ($r.Width -gt (Px 80) -and $r.Height -gt (Px 42)) {
+            DT $gfx $it.Name $F.UiBold (Rect ($r.X + (Px 8)) ($r.Y + (Px 7)) ($r.Width - (Px 16)) (Px 24)) ([System.Drawing.Color]::White) $TF_L
+            DT $gfx (Fmt $it.Size) $F.Small (Rect ($r.X + (Px 8)) ($r.Y + (Px 31)) ($r.Width - (Px 16)) (Px 20)) ([System.Drawing.Color]::FromArgb(235,255,255,255)) $TF_L
+        }
+        $script:treemapHits += [pscustomobject]@{ Rect = $r; Path = $it.Path }
+        $x += $rw
+        $remainingW -= $rw
+        if ($remainingW -le 0) { break }
+    }
+}
+
+function Show-Treemap($S) {
+    if (-not $S) { return }
+    if (-not $S.Total.ContainsKey($S.Current)) { $S.Current = $S.Root }
+    $lblCrumb.Text = 'Карта диска'
+    $lblCrumbSub.Text = 'Нажми на прямоугольник папки, чтобы перейти внутрь  ·  ' + $S.Current
+    Set-Icon $icoUp ($S.Current -ne $S.Root)
+    Set-Icon $icoExplore $true
+    Show-Only $treemapPanel
+    $treemapPanel.Invalidate()
 }
 
 function Show-Folder([string]$path) {
