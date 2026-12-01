@@ -1,0 +1,21 @@
+name: Windows validation
+
+on:
+  push:
+    branches:
+      - main
+      - 'codex/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  powershell-parse:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Validate PowerShell script and critical safeguards
+        shell: powershell
+        run: .\tests\Validate.ps1
