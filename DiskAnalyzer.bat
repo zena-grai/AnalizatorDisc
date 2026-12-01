@@ -13,7 +13,7 @@ exit /b
 
 # При каждом изменении, которое заливается на GitHub, увеличивай версию:
 # по ней программа понимает, что пора обновиться.
-$AppVersion = '1.3.3'
+$AppVersion = '1.3.4'
 $RepoUrl    = 'https://github.com/zena-grai/AnalizatorDisc'
 $RawUrl     = 'https://raw.githubusercontent.com/zena-grai/AnalizatorDisc/main/DiskAnalyzer.bat'
 
@@ -790,113 +790,192 @@ function Set-Busy([bool]$b) {
     $form.Cursor = if ($b) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
 }
 
+# Рабочий код выполняется в отдельном Runspace и не обращается к WinForms.
+$script:scanWorker = {
+    param([string]$root, [hashtable]$state)
+    $ErrorActionPreference = 'Stop'
+    function New-ScanDict([string]$type) {
+        New-Object "System.Collections.Generic.Dictionary[string,$type]" ([StringComparer]::OrdinalIgnoreCase)
+    }
+    try {
+        $own = New-ScanDict 'long'
+        $total = New-ScanDict 'long'
+        $files = New-ScanDict 'long'
+        $parentOf = New-ScanDict 'string'
+        $children = New-ScanDict 'object'
+        $order = New-Object System.Collections.Generic.List[string]
+        $big = New-Object System.Collections.Generic.List[object]
+        $stack = New-Object System.Collections.Generic.Stack[string]
+        $stack.Push($root)
+        $nFiles = 0L; $scanned = 0L; $denied = 0
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($stack.Count -gt 0) {
+            if ($state.Cancel) { break }
+            $path = $stack.Pop()
+            $order.Add($path)
+            $sum = 0L; $cnt = 0L; $enumerated = 0L
+            $kids = New-Object System.Collections.Generic.List[string]
+            try {
+                foreach ($item in ([IO.DirectoryInfo]$path).EnumerateFileSystemInfos()) {
+                    $enumerated++
+                    if ($state.Cancel) { break }
+                    $attr = $item.Attributes
+                    if ($attr -band [IO.FileAttributes]::Directory) {
+                        if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }
+                        $kids.Add($item.FullName)
+                        $parentOf[$item.FullName] = $path
+                        $stack.Push($item.FullName)
+                    }
+                    else {
+                        if (([int]$attr -band 0x00401000) -ne 0) { continue }
+                        $len = $item.Length
+                        $sum += $len; $cnt++
+                        if ($len -ge 100MB) {
+                            $big.Add([pscustomobject]@{ Path = $item.FullName; Size = $len; Date = $item.LastWriteTime })
+                        }
+                    }
+                    if ($enumerated % 500 -eq 0) {
+                        $state.Folders = $order.Count
+                        $state.Files = $nFiles + $cnt
+                        $state.Bytes = $scanned + $sum
+                        $state.CurrentPath = $path
+                        $state.CurrentEntries = $enumerated
+                        $state.Elapsed = $sw.Elapsed.TotalSeconds
+                    }
+                }
+            } catch { $denied++ }
+            $own[$path] = $sum; $total[$path] = $sum; $files[$path] = $cnt
+            $children[$path] = $kids
+            $nFiles += $cnt; $scanned += $sum
+            $state.Folders = $order.Count
+            $state.Files = $nFiles
+            $state.Bytes = $scanned
+            $state.CurrentPath = $path
+            $state.CurrentEntries = $enumerated
+            $state.Elapsed = $sw.Elapsed.TotalSeconds
+            $state.Denied = $denied
+            if ($state.Cancel) { break }
+        }
+        for ($j = $order.Count - 1; $j -ge 1; $j--) {
+            $p = $order[$j]; $par = $parentOf[$p]
+            $total[$par] += $total[$p]
+            $files[$par] += $files[$p]
+        }
+        $sw.Stop()
+        $state.Elapsed = $sw.Elapsed.TotalSeconds
+        $state.Status = 'Complete'
+        [pscustomobject]@{
+            Root = $root; Own = $own; Total = $total; Files = $files
+            ParentOf = $parentOf; Children = $children; Big = $big
+            Current = $root; Scanned = $scanned; Partial = [bool]$state.Cancel
+            FolderCount = $order.Count; FileCount = $nFiles
+            Denied = $denied; Elapsed = $sw.Elapsed.TotalSeconds
+        }
+    }
+    catch {
+        $state.Error = $_.Exception.ToString()
+        $state.Status = 'Failed'
+    }
+}
+
+$script:scanPowerShell = $null
+$script:scanAsync = $null
+$script:scanShared = $null
+$script:scanRoot = $null
+$script:scanTimer = New-Object System.Windows.Forms.Timer
+$script:scanTimer.Interval = 200
+
+function Complete-Scan {
+    if (-not $script:scanPowerShell -or -not $script:scanAsync) { return }
+    $script:scanTimer.Stop()
+    $root = $script:scanRoot
+    try {
+        $output = @($script:scanPowerShell.EndInvoke($script:scanAsync))
+        if ($script:scanShared.Error) { throw $script:scanShared.Error }
+        if ($output.Count -eq 0) { throw 'Фоновое сканирование не вернуло результат.' }
+        $result = $output[$output.Count - 1]
+        $script:results[$root] = $result
+        $msg = 'Готово за {0:N0} сек  ·  {1:N0} файлов в {2:N0} папках  ·  всего {3}' -f $result.Elapsed, $result.FileCount, $result.FolderCount, (Fmt $result.Scanned)
+        if ($result.Partial) { $msg = 'Остановлено, результаты неполные  ·  ' + $msg }
+        if ($result.Denied -gt 0) {
+            $msg += "  ·  нет доступа к $($result.Denied) папкам"
+            if (-not $script:isAdmin) { $msg += ' (чтобы видеть всё: шестерёнка → «Перезапустить от администратора»)' }
+        }
+        $lblStatus.Text = $msg
+        Set-Busy $false
+        Refresh-Sidebar
+        Refresh-Main
+    }
+    catch {
+        Set-Busy $false
+        $lblStatus.Text = 'Не удалось завершить сканирование'
+        Show-Error $_
+    }
+    finally {
+        try { $script:scanPowerShell.Dispose() } catch {}
+        $script:scanPowerShell = $null
+        $script:scanAsync = $null
+        $script:scanShared = $null
+        $script:scanRoot = $null
+    }
+}
+
+$script:scanTimer.add_Tick({
+    if ($form.IsDisposed) {
+        if ($script:scanShared) { $script:scanShared.Cancel = $true }
+        $script:scanTimer.Stop()
+        return
+    }
+    if ($script:scanAsync -and $script:scanAsync.IsCompleted) {
+        Complete-Scan
+        return
+    }
+    if ($script:scanShared) {
+        $state = $script:scanShared
+        $status = 'Папок: {0:N0}   ·   файлов: {1:N0}   ·   в текущей папке: {2:N0}   ·   {3:N0} сек' -f $state.Folders, $state.Files, $state.CurrentEntries, $state.Elapsed
+        Set-Empty $G.Search "Сканирую $script:scanRoot" $status $state.CurrentPath
+    }
+})
+
 function Start-Scan([string]$root) {
     if (-not $root -or -not (Test-Path -LiteralPath $root)) { return }
+    if ($script:scanning) { return }
     $root = ([IO.DirectoryInfo]$root).FullName
-
     $script:scanning = $root
     $script:sel = $root
+    $script:scanRoot = $root
     $script:cancel = $false
+    $script:scanShared = [hashtable]::Synchronized(@{
+        Cancel = $false; Status = 'Running'; Error = $null
+        Folders = 0; Files = 0L; Bytes = 0L; CurrentPath = $root
+        CurrentEntries = 0L; Elapsed = 0.0; Denied = 0
+    })
     Set-Busy $true
     $lb.Invalidate()
     foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel)) { $cx.Visible = $false }
     $emPanel.Visible = $true
     $lblCrumb.Text = $root
-    $lblCrumbSub.Text = 'идёт сканирование…'
+    $lblCrumbSub.Text = 'идёт сканирование в фоновом режиме…'
     Set-Icon $icoUp ($false); Set-Icon $icoExplore ($false); Set-Icon $icoReport ($false)
-    Set-Empty $G.Search "Сканирую $root" 'Подготовка…' ''
-
-    $own      = New-Dict 'long'
-    $total    = New-Dict 'long'
-    $files    = New-Dict 'long'
-    $parentOf = New-Dict 'string'
-    $children = New-Dict 'object'
-    $order    = New-Object System.Collections.Generic.List[string]
-    $big      = New-Object System.Collections.Generic.List[object]
-    $stack    = New-Object System.Collections.Generic.Stack[string]
-    $stack.Push($root)
-    $nFiles = 0L; $scanned = 0L; $denied = 0
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-
-    while ($stack.Count -gt 0) {
-        if ($script:cancel -or $form.IsDisposed) { break }
-        $path = $stack.Pop()
-        $order.Add($path)
-        $sum = 0L; $cnt = 0L; $enumerated = 0L
-        $kids = New-Object System.Collections.Generic.List[string]
-        try {
-            foreach ($item in ([IO.DirectoryInfo]$path).EnumerateFileSystemInfos()) {
-                $enumerated++
-                # Проверяем отмену и обновляем интерфейс даже внутри одной очень большой папки.
-                if ($enumerated % 500 -eq 0) {
-                    Set-Empty $G.Search "Сканирую $root" `
-                        ('Папок: {0:N0}   ·   файлов: {1:N0}   ·   в текущей папке: {2:N0}   ·   {3:N0} сек' -f $order.Count, $nFiles, $enumerated, $sw.Elapsed.TotalSeconds) `
-                        $path
-                    [System.Windows.Forms.Application]::DoEvents()
-                    if ($script:cancel -or $form.IsDisposed) { break }
-                }
-                $attr = $item.Attributes
-                if ($attr -band [IO.FileAttributes]::Directory) {
-                    if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }   # ссылки не считаем дважды
-                    $kids.Add($item.FullName)
-                    $parentOf[$item.FullName] = $path
-                    $stack.Push($item.FullName)
-                }
-                else {
-                    if (([int]$attr -band 0x00401000) -ne 0) { continue }            # не скачанные файлы OneDrive
-                    $len = $item.Length
-                    $sum += $len; $cnt++
-                    if ($len -ge 100MB) {
-                        $big.Add([pscustomobject]@{ Path = $item.FullName; Size = $len; Date = $item.LastWriteTime })
-                    }
-                }
-            }
-        } catch { $denied++ }
-
-        $own[$path] = $sum; $total[$path] = $sum; $files[$path] = $cnt
-        $children[$path] = $kids
-        $nFiles += $cnt; $scanned += $sum
-
-        if ($script:cancel -or $form.IsDisposed) { break }
-
-        if ($order.Count % 300 -eq 0) {
-            Set-Empty $G.Search "Сканирую $root" `
-                ('Папок: {0:N0}   ·   файлов: {1:N0}   ·   объём: {2}   ·   {3:N0} сек' -f $order.Count, $nFiles, (Fmt $scanned), $sw.Elapsed.TotalSeconds) `
-                $path
-            [System.Windows.Forms.Application]::DoEvents()
-            if ($script:cancel -or $form.IsDisposed) { break }
-        }
+    Set-Empty $G.Search "Сканирую $root" 'Подготовка фонового потока…' ''
+    try {
+        $script:scanPowerShell = [PowerShell]::Create()
+        [void]$script:scanPowerShell.AddScript($script:scanWorker.ToString())
+        [void]$script:scanPowerShell.AddArgument($root)
+        [void]$script:scanPowerShell.AddArgument($script:scanShared)
+        $script:scanAsync = $script:scanPowerShell.BeginInvoke()
+        $script:scanTimer.Start()
     }
-    if ($form.IsDisposed) { return }
-
-    Set-Empty $G.Search "Сканирую $root" 'Подсчитываю итоги…' ''
-    [System.Windows.Forms.Application]::DoEvents()
-    for ($j = $order.Count - 1; $j -ge 1; $j--) {
-        $p = $order[$j]; $par = $parentOf[$p]
-        $total[$par] += $total[$p]
-        $files[$par] += $files[$p]
+    catch {
+        if ($script:scanPowerShell) { try { $script:scanPowerShell.Dispose() } catch {} }
+        $script:scanPowerShell = $null
+        $script:scanAsync = $null
+        $script:scanShared = $null
+        $script:scanRoot = $null
+        Set-Busy $false
+        throw
     }
-    $sw.Stop()
-
-    $script:results[$root] = [pscustomobject]@{
-        Root = $root; Own = $own; Total = $total; Files = $files
-        ParentOf = $parentOf; Children = $children; Big = $big
-        Current = $root; Scanned = $scanned; Partial = [bool]$script:cancel
-    }
-
-    $msg = 'Готово за {0:N0} сек  ·  {1:N0} файлов в {2:N0} папках  ·  всего {3}' -f $sw.Elapsed.TotalSeconds, $nFiles, $order.Count, (Fmt $scanned)
-    if ($script:cancel) { $msg = 'Остановлено, результаты неполные  ·  ' + $msg }
-    if ($denied -gt 0)  {
-        $msg += "  ·  нет доступа к $denied папкам"
-        if (-not $script:isAdmin) { $msg += ' (чтобы видеть всё: шестерёнка → «Перезапустить от администратора»)' }
-    }
-    $lblStatus.Text = $msg
-
-    Set-Busy $false
-    Refresh-Sidebar
-    Refresh-Main
 }
-
 # ---------------------------------------------------------------------
 #  Основная область
 # ---------------------------------------------------------------------
@@ -1754,7 +1833,7 @@ $lb.add_DoubleClick({
 })
 
 $btnScan.add_Click({
-    if ($script:scanning) { $script:cancel = $true; return }
+    if ($script:scanning) { $script:cancel = $true; if ($script:scanShared) { $script:scanShared.Cancel = $true }; return }
     Safe { Start-Scan $script:sel }
 })
 
@@ -1834,7 +1913,7 @@ $form.add_KeyDown({
     }
 })
 
-$form.add_FormClosing({ $script:cancel = $true })
+$form.add_FormClosing({ $script:cancel = $true; if ($script:scanShared) { $script:scanShared.Cancel = $true } })
 $form.add_Shown({
     if ($script:settings.AutoUpdate) { Start-UpdateCheck $true }
     try { Unblock-File -LiteralPath $env:APP_PATH } catch {}   # чтобы Windows больше не спрашивала про скачанный файл
