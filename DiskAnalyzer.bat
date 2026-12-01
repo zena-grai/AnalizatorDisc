@@ -13,7 +13,7 @@ exit /b
 
 # При каждом изменении, которое заливается на GitHub, увеличивай версию:
 # по ней программа понимает, что пора обновиться.
-$AppVersion = '1.3.2'
+$AppVersion = '1.3.6'
 $RepoUrl    = 'https://github.com/zena-grai/AnalizatorDisc'
 $RawUrl     = 'https://raw.githubusercontent.com/zena-grai/AnalizatorDisc/main/DiskAnalyzer.bat'
 
@@ -44,6 +44,36 @@ public static class Native {
     }
     public static void DarkScroll(IntPtr h) { try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch {} }
     public static void Cue(IntPtr h, string text) { try { SendMessage(h, 0x1501, (IntPtr)1, text); } catch {} }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr handle, out BY_HANDLE_FILE_INFORMATION info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    public static string FileId(string path) {
+        IntPtr h = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return null;
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info)) return null;
+            return info.VolumeSerialNumber.ToString("X8") + ":" +
+                   info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+        } finally { CloseHandle(h); }
+    }
 }
 
 public class DarkListView : ListView {
@@ -137,7 +167,8 @@ $TF_C = [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter,
 $script:results      = @{}       # путь -> результаты сканирования
 $script:extraFolders = New-Object System.Collections.Generic.List[string]
 $script:sel          = 'C:\'     # выбранный диск/папка
-$script:view         = 'folders' # folders | files | tips
+$script:view         = 'folders' # folders | files | tips | treemap | duplicates
+$script:treemapHits  = @()
 $script:scanning     = $null
 $script:cancel       = $false
 $script:suppress     = $false
@@ -160,8 +191,19 @@ function New-Dict([string]$valueType) {
     return ,$d    # запятая не даёт PowerShell превратить пустой словарь в $null
 }
 
+function Write-AppLog([string]$message, [string]$level = 'ERROR') {
+    try {
+        $dir = Join-Path $env:LOCALAPPDATA 'AnalizatorDisc\logs'
+        if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        $file = Join-Path $dir ('AnalizatorDisc-{0:yyyy-MM-dd}.log' -f (Get-Date))
+        $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [{1}] {2}{3}' -f (Get-Date), $level, $message, [Environment]::NewLine
+        [IO.File]::AppendAllText($file, $line, (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+}
 function Show-Error($err) {
-    Show-Message "$($err.Exception.Message)`n`nСтрока: $($err.InvocationInfo.ScriptLineNumber)" 'Что-то пошло не так' 'error'
+    $details = $err.Exception.Message + [Environment]::NewLine + 'Строка: ' + $err.InvocationInfo.ScriptLineNumber
+    Write-AppLog ("UI error: " + $err.ToString() + [Environment]::NewLine + $details)
+    Show-Message "$details" 'Что-то пошло не так' 'error'
 }
 
 function Open-InExplorer([string]$path, [switch]$Select) {
@@ -453,6 +495,47 @@ $lvFiles = New-DarkList @(
     @('Папка', 300, 'L', 'dim'))
 $lvTips = New-DarkList @(
     @('Что это', 330, 'L', 'icon'), @('Размер', 100, 'R', 'size'), @('Что с этим делать', 500, 'L', 'dim'))
+$lvDuplicates = New-DarkList @(
+    @('Файл (путь)', 420, 'L', 'icon'), @('Размер', 110, 'R', 'size'),
+    @('Копий', 70, 'R', 'dim'), @('Можно освободить', 150, 'R', 'size'))
+$duplicatesPanel = New-Object System.Windows.Forms.Panel
+$duplicatesPanel.Dock = 'Fill'; $duplicatesPanel.BackColor = $C.Bg
+$duplicatesHead = New-Object System.Windows.Forms.Panel
+$duplicatesHead.Dock = 'Top'; $duplicatesHead.Height = Px 54; $duplicatesHead.BackColor = $C.Bg
+$lblDuplicatesStatus = New-Object System.Windows.Forms.Label
+$lblDuplicatesStatus.AutoSize = $false; $lblDuplicatesStatus.ForeColor = $C.Sub
+$lblDuplicatesStatus.Font = $F.Small; $lblDuplicatesStatus.Location = Pt (Px 10) (Px 17)
+$lblDuplicatesStatus.Size = Sz (Px 420) (Px 24)
+$duplicatesHead.Controls.Add($lblDuplicatesStatus)
+$btnFindDuplicates = New-FlatButton 'Найти дубликаты' $C.Accent $C.AccentHover ([System.Drawing.Color]::White)
+$btnFindDuplicates.Size = Sz (Px 190) (Px 34)
+$btnFindDuplicates.Location = Pt (Px 440) (Px 9)
+$duplicatesHead.Controls.Add($btnFindDuplicates)
+$duplicatesHead.add_Resize({ $btnFindDuplicates.Location = Pt ($duplicatesHead.ClientSize.Width - $btnFindDuplicates.Width - (Px 10)) (Px 9) })
+$duplicatesPanel.Controls.Add($lvDuplicates)
+$duplicatesPanel.Controls.Add($duplicatesHead)
+$btnFindDuplicates.add_Click({
+    if ($script:scanning) { return }
+    $script:view = 'duplicates'
+    Start-Scan $script:sel -FindDuplicates
+})
+
+$treemapPanel = New-Object System.Windows.Forms.Panel
+$treemapPanel.Dock = 'Fill'
+$treemapPanel.BackColor = $C.Bg
+$treemapPanel.add_Paint({ Paint-Treemap $_.Graphics })
+$treemapPanel.add_MouseDown({
+    foreach ($hit in $script:treemapHits) {
+        if ($hit.Rect.Contains($_.Location) -and $hit.Path) {
+            $txtSearch.Text = ''
+            $script:view = 'folders'
+            Show-Folder $hit.Path
+            Refresh-Main
+            break
+        }
+    }
+})
+$treemapPanel.add_Resize({ $this.Invalidate() })
 
 $tipsPanel = New-Object System.Windows.Forms.Panel
 $tipsPanel.Dock = 'Fill'; $tipsPanel.BackColor = $C.Bg
@@ -512,7 +595,7 @@ function Set-Empty([string]$glyph, [string]$title, [string]$l1, [string]$l2) {
     Center-Empty
 }
 
-$content.Controls.AddRange(@($lvFolders, $lvFiles, $tipsPanel, $emPanel))
+$content.Controls.AddRange(@($lvFolders, $lvFiles, $tipsPanel, $treemapPanel, $duplicatesPanel, $emPanel))
 
 # --- Верхняя панель ---
 $topbar = New-Object System.Windows.Forms.Panel
@@ -652,7 +735,9 @@ $i = 0
 foreach ($v in @(
         @('folders', $G.Folder, 'Папки'),
         @('files',   $G.File,   'Большие файлы'),
-        @('tips',    $G.Bulb,   'Советы по очистке'))) {
+        @('tips',    $G.Bulb,   'Советы по очистке'),
+        @('treemap', $G.Panel, 'Карта диска'),
+        @('duplicates', $G.Search, 'Поиск дубликатов'))) {
     $ico = New-IconButton $rail $v[1] $v[2] 40
     $ico.Location = Pt (Px 6) ((Px 12) + $i * (Px 48))
     $ico.Name = $v[0]
@@ -790,108 +875,250 @@ function Set-Busy([bool]$b) {
     $form.Cursor = if ($b) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
 }
 
-function Start-Scan([string]$root) {
-    if (-not $root -or -not (Test-Path -LiteralPath $root)) { return }
-    $root = ([IO.DirectoryInfo]$root).FullName
-
-    $script:scanning = $root
-    $script:sel = $root
-    $script:cancel = $false
-    Set-Busy $true
-    $lb.Invalidate()
-    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel)) { $cx.Visible = $false }
-    $emPanel.Visible = $true
-    $lblCrumb.Text = $root
-    $lblCrumbSub.Text = 'идёт сканирование…'
-    Set-Icon $icoUp ($false); Set-Icon $icoExplore ($false); Set-Icon $icoReport ($false)
-    Set-Empty $G.Search "Сканирую $root" 'Подготовка…' ''
-
-    $own      = New-Dict 'long'
-    $total    = New-Dict 'long'
-    $files    = New-Dict 'long'
-    $parentOf = New-Dict 'string'
-    $children = New-Dict 'object'
-    $order    = New-Object System.Collections.Generic.List[string]
-    $big      = New-Object System.Collections.Generic.List[object]
-    $stack    = New-Object System.Collections.Generic.Stack[string]
-    $stack.Push($root)
-    $nFiles = 0L; $scanned = 0L; $denied = 0
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-
-    while ($stack.Count -gt 0) {
-        $path = $stack.Pop()
-        $order.Add($path)
-        $sum = 0L; $cnt = 0L
-        $kids = New-Object System.Collections.Generic.List[string]
-        try {
-            foreach ($item in ([IO.DirectoryInfo]$path).EnumerateFileSystemInfos()) {
-                $attr = $item.Attributes
-                if ($attr -band [IO.FileAttributes]::Directory) {
-                    if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }   # ссылки не считаем дважды
-                    $kids.Add($item.FullName)
-                    $parentOf[$item.FullName] = $path
-                    $stack.Push($item.FullName)
-                }
-                else {
-                    if (([int]$attr -band 0x00401000) -ne 0) { continue }            # не скачанные файлы OneDrive
-                    $len = $item.Length
-                    $sum += $len; $cnt++
-                    if ($len -ge 100MB) {
-                        $big.Add([pscustomobject]@{ Path = $item.FullName; Size = $len; Date = $item.LastWriteTime })
+# Рабочий код выполняется в отдельном Runspace и не обращается к WinForms.
+$script:scanWorker = {
+    param([string]$root, [hashtable]$state, [bool]$findDuplicates)
+    $ErrorActionPreference = 'Stop'
+    function New-ScanDict([string]$type) {
+        New-Object "System.Collections.Generic.Dictionary[string,$type]" ([StringComparer]::OrdinalIgnoreCase)
+    }
+    try {
+        $own = New-ScanDict 'long'
+        $total = New-ScanDict 'long'
+        $files = New-ScanDict 'long'
+        $parentOf = New-ScanDict 'string'
+        $children = New-ScanDict 'object'
+        $order = New-Object System.Collections.Generic.List[string]
+        $big = New-Object System.Collections.Generic.List[object]
+        $dupeCandidates = New-Object 'System.Collections.Generic.Dictionary[long,System.Collections.Generic.List[string]]'
+        $seenFileIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $hardLinksSkipped = 0L
+        $stack = New-Object System.Collections.Generic.Stack[string]
+        $stack.Push($root)
+        $nFiles = 0L; $scanned = 0L; $denied = 0
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($stack.Count -gt 0) {
+            if ($state.Cancel) { break }
+            $path = $stack.Pop()
+            $order.Add($path)
+            $sum = 0L; $cnt = 0L; $enumerated = 0L
+            $kids = New-Object System.Collections.Generic.List[string]
+            try {
+                foreach ($item in ([IO.DirectoryInfo]$path).EnumerateFileSystemInfos()) {
+                    $enumerated++
+                    if ($state.Cancel) { break }
+                    $attr = $item.Attributes
+                    if ($attr -band [IO.FileAttributes]::Directory) {
+                        if ($attr -band [IO.FileAttributes]::ReparsePoint) { continue }
+                        $kids.Add($item.FullName)
+                        $parentOf[$item.FullName] = $path
+                        $stack.Push($item.FullName)
+                    }
+                    else {
+                        if (([int]$attr -band 0x00401000) -ne 0) { continue }
+                        $len = $item.Length
+                        $cnt++
+                        if ('Native' -as [type]) {
+                            $fileId = [Native]::FileId($item.FullName)
+                            if ($fileId -and -not $seenFileIds.Add($fileId)) {
+                                $hardLinksSkipped++
+                                continue
+                            }
+                        }
+                        $sum += $len
+                        if ($findDuplicates -and $len -ge 1MB) {
+                            if (-not $dupeCandidates.ContainsKey([long]$len)) {
+                                $dupeCandidates[[long]$len] = New-Object 'System.Collections.Generic.List[string]'
+                            }
+                            $dupeCandidates[[long]$len].Add($item.FullName)
+                        }
+                        if ($len -ge 100MB) {
+                            $big.Add([pscustomobject]@{ Path = $item.FullName; Size = $len; Date = $item.LastWriteTime })
+                        }
+                    }
+                    if ($enumerated % 500 -eq 0) {
+                        $state.Folders = $order.Count
+                        $state.Files = $nFiles + $cnt
+                        $state.Bytes = $scanned + $sum
+                        $state.CurrentPath = $path
+                        $state.CurrentEntries = $enumerated
+                        $state.Elapsed = $sw.Elapsed.TotalSeconds
                     }
                 }
-            }
-        } catch { $denied++ }
-
-        $own[$path] = $sum; $total[$path] = $sum; $files[$path] = $cnt
-        $children[$path] = $kids
-        $nFiles += $cnt; $scanned += $sum
-
-        if ($order.Count % 300 -eq 0) {
-            Set-Empty $G.Search "Сканирую $root" `
-                ('Папок: {0:N0}   ·   файлов: {1:N0}   ·   объём: {2}   ·   {3:N0} сек' -f $order.Count, $nFiles, (Fmt $scanned), $sw.Elapsed.TotalSeconds) `
-                $path
-            [System.Windows.Forms.Application]::DoEvents()
-            if ($script:cancel -or $form.IsDisposed) { break }
+            } catch { $denied++ }
+            $own[$path] = $sum; $total[$path] = $sum; $files[$path] = $cnt
+            $children[$path] = $kids
+            $nFiles += $cnt; $scanned += $sum
+            $state.Folders = $order.Count
+            $state.Files = $nFiles
+            $state.Bytes = $scanned
+            $state.CurrentPath = $path
+            $state.CurrentEntries = $enumerated
+            $state.Elapsed = $sw.Elapsed.TotalSeconds
+            $state.Denied = $denied
+            $state.HardLinksSkipped = $hardLinksSkipped
+            if ($state.Cancel) { break }
+        }
+        for ($j = $order.Count - 1; $j -ge 1; $j--) {
+            $p = $order[$j]; $par = $parentOf[$p]
+            $total[$par] += $total[$p]
+            $files[$par] += $files[$p]
+        }
+        $duplicates = New-Object System.Collections.Generic.List[object]
+        if ($findDuplicates -and -not $state.Cancel) {
+            $state.Status = 'Hashing'
+            $state.HashProgress = 0
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                foreach ($entry in $dupeCandidates.GetEnumerator()) {
+                    if ($state.Cancel) { break }
+                    if ($entry.Value.Count -lt 2) { continue }
+                    $byHash = New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.Generic.List[string]]' ([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($filePath in $entry.Value) {
+                        if ($state.Cancel) { break }
+                        try {
+                            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+                            $stream = [IO.File]::Open($filePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+                            try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') } finally { $stream.Dispose() }
+                            if (-not $byHash.ContainsKey($digest)) { $byHash[$digest] = New-Object System.Collections.Generic.List[string] }
+                            $byHash[$digest].Add($filePath)
+                        } catch { $denied++ }
+                    }
+                    foreach ($same in $byHash.GetEnumerator()) {
+                        if ($same.Value.Count -gt 1) {
+                            $duplicates.Add([pscustomobject]@{ Size = [long]$entry.Key; Hash = $same.Key; Paths = @($same.Value.ToArray()) })
+                        }
+                    }
+                    $state.HashProgress++
+                }
+            } finally { $sha.Dispose() }
+        }
+        $sw.Stop()
+        $state.Elapsed = $sw.Elapsed.TotalSeconds
+        $state.Status = 'Complete'
+        [pscustomobject]@{
+            Root = $root; Own = $own; Total = $total; Files = $files
+            ParentOf = $parentOf; Children = $children; Big = $big
+            Duplicates = @($duplicates.ToArray()); DuplicatesScanned = [bool]($findDuplicates -and -not $state.Cancel)
+            Current = $root; Scanned = $scanned; Partial = [bool]$state.Cancel
+            FolderCount = $order.Count; FileCount = $nFiles
+            Denied = $denied; HardLinksSkipped = $hardLinksSkipped; Elapsed = $sw.Elapsed.TotalSeconds
         }
     }
-    if ($form.IsDisposed) { return }
-
-    Set-Empty $G.Search "Сканирую $root" 'Подсчитываю итоги…' ''
-    [System.Windows.Forms.Application]::DoEvents()
-    for ($j = $order.Count - 1; $j -ge 1; $j--) {
-        $p = $order[$j]; $par = $parentOf[$p]
-        $total[$par] += $total[$p]
-        $files[$par] += $files[$p]
+    catch {
+        $state.Error = $_.Exception.ToString()
+        $state.Status = 'Failed'
     }
-    $sw.Stop()
-
-    $script:results[$root] = [pscustomobject]@{
-        Root = $root; Own = $own; Total = $total; Files = $files
-        ParentOf = $parentOf; Children = $children; Big = $big
-        Current = $root; Scanned = $scanned; Partial = [bool]$script:cancel
-    }
-
-    $msg = 'Готово за {0:N0} сек  ·  {1:N0} файлов в {2:N0} папках  ·  всего {3}' -f $sw.Elapsed.TotalSeconds, $nFiles, $order.Count, (Fmt $scanned)
-    if ($script:cancel) { $msg = 'Остановлено, результаты неполные  ·  ' + $msg }
-    if ($denied -gt 0)  {
-        $msg += "  ·  нет доступа к $denied папкам"
-        if (-not $script:isAdmin) { $msg += ' (чтобы видеть всё: шестерёнка → «Перезапустить от администратора»)' }
-    }
-    $lblStatus.Text = $msg
-
-    Set-Busy $false
-    Refresh-Sidebar
-    Refresh-Main
 }
 
+$script:scanPowerShell = $null
+$script:scanAsync = $null
+$script:scanShared = $null
+$script:scanRoot = $null
+$script:scanTimer = New-Object System.Windows.Forms.Timer
+$script:scanTimer.Interval = 200
+
+function Complete-Scan {
+    if (-not $script:scanPowerShell -or -not $script:scanAsync) { return }
+    $script:scanTimer.Stop()
+    $root = $script:scanRoot
+    try {
+        $output = @($script:scanPowerShell.EndInvoke($script:scanAsync))
+        if ($script:scanShared.Error) { Write-AppLog ('Background scan failed: ' + $script:scanShared.Error); throw $script:scanShared.Error }
+        if ($output.Count -eq 0) { throw 'Фоновое сканирование не вернуло результат.' }
+        $result = $output[$output.Count - 1]
+        $script:results[$root] = $result
+        $msg = 'Готово за {0:N0} сек  ·  {1:N0} файлов в {2:N0} папках  ·  всего {3}' -f $result.Elapsed, $result.FileCount, $result.FolderCount, (Fmt $result.Scanned)
+        if ($result.DuplicatesScanned) { $msg += '  ·  групп дубликатов: ' + $result.Duplicates.Count }
+        if ($result.Partial) { $msg = 'Остановлено, результаты неполные  ·  ' + $msg }
+        if ($result.HardLinksSkipped -gt 0) { $msg += "  ·  исключено повторных hard links: $($result.HardLinksSkipped)" }
+        if ($result.Denied -gt 0) {
+            $msg += "  ·  нет доступа к $($result.Denied) папкам"
+            if (-not $script:isAdmin) { $msg += ' (чтобы видеть всё: шестерёнка → «Перезапустить от администратора»)' }
+        }
+        $lblStatus.Text = $msg
+        Set-Busy $false
+        Refresh-Sidebar
+        Refresh-Main
+    }
+    catch {
+        Set-Busy $false
+        $lblStatus.Text = 'Не удалось завершить сканирование'
+        Show-Error $_
+    }
+    finally {
+        try { $script:scanPowerShell.Dispose() } catch {}
+        $script:scanPowerShell = $null
+        $script:scanAsync = $null
+        $script:scanShared = $null
+        $script:scanRoot = $null
+    }
+}
+
+$script:scanTimer.add_Tick({
+    if ($form.IsDisposed) {
+        if ($script:scanShared) { $script:scanShared.Cancel = $true }
+        $script:scanTimer.Stop()
+        return
+    }
+    if ($script:scanAsync -and $script:scanAsync.IsCompleted) {
+        Complete-Scan
+        return
+    }
+    if ($script:scanShared) {
+        $state = $script:scanShared
+        $status = if ($state.Status -eq 'Hashing') { 'Сравнение SHA-256… обработано групп размеров: ' + $state.HashProgress } else { 'Папок: {0:N0}   ·   файлов: {1:N0}   ·   в текущей папке: {2:N0}   ·   {3:N0} сек' -f $state.Folders, $state.Files, $state.CurrentEntries, $state.Elapsed }
+        Set-Empty $G.Search "Сканирую $script:scanRoot" $status $state.CurrentPath
+    }
+})
+
+function Start-Scan([string]$root, [switch]$FindDuplicates) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { return }
+    if ($script:scanning) { return }
+    $root = ([IO.DirectoryInfo]$root).FullName
+    $script:scanning = $root
+    $script:sel = $root
+    $script:scanRoot = $root
+    $script:cancel = $false
+    $script:scanShared = [hashtable]::Synchronized(@{
+        Cancel = $false; Status = 'Running'; Error = $null; HashProgress = 0
+        Folders = 0; Files = 0L; Bytes = 0L; CurrentPath = $root
+        CurrentEntries = 0L; Elapsed = 0.0; Denied = 0; HardLinksSkipped = 0L
+    })
+    Set-Busy $true
+    $lb.Invalidate()
+    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $treemapPanel, $duplicatesPanel)) { $cx.Visible = $false }
+    $emPanel.Visible = $true
+    $lblCrumb.Text = $root
+    $lblCrumbSub.Text = 'идёт сканирование в фоновом режиме…'
+    Set-Icon $icoUp ($false); Set-Icon $icoExplore ($false); Set-Icon $icoReport ($false)
+    Set-Empty $G.Search "Сканирую $root" 'Подготовка фонового потока…' ''
+    try {
+        $script:scanPowerShell = [PowerShell]::Create()
+        [void]$script:scanPowerShell.AddScript($script:scanWorker.ToString())
+        [void]$script:scanPowerShell.AddArgument($root)
+        [void]$script:scanPowerShell.AddArgument($script:scanShared)
+        [void]$script:scanPowerShell.AddArgument([bool]$FindDuplicates)
+        $script:scanAsync = $script:scanPowerShell.BeginInvoke()
+        $script:scanTimer.Start()
+    }
+    catch {
+        if ($script:scanPowerShell) { try { $script:scanPowerShell.Dispose() } catch {} }
+        $script:scanPowerShell = $null
+        $script:scanAsync = $null
+        $script:scanShared = $null
+        $script:scanRoot = $null
+        Set-Busy $false
+        throw
+    }
+}
 # ---------------------------------------------------------------------
 #  Основная область
 # ---------------------------------------------------------------------
 function Get-Current { if ($script:results.ContainsKey($script:sel)) { $script:results[$script:sel] } else { $null } }
 
 function Show-Only($ctrl) {
-    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $emPanel)) { $cx.Visible = ($cx -eq $ctrl) }
+    foreach ($cx in @($lvFolders, $lvFiles, $tipsPanel, $treemapPanel, $duplicatesPanel, $emPanel)) { $cx.Visible = ($cx -eq $ctrl) }
 }
 
 function Matches([string]$text) {
@@ -921,7 +1148,67 @@ function Refresh-Main {
         'folders' { Show-Folder $S.Current }
         'files'   { Fill-BigFiles $S }
         'tips'    { Fill-Tips $S }
+        'treemap' { Show-Treemap $S }
+        'duplicates' { Fill-Duplicates $S }
     }
+}
+
+function Paint-Treemap($gfx) {
+    $gfx.Clear($C.Bg)
+    $script:treemapHits = @()
+    $S = Get-Current
+    if (-not $S) { return }
+    $path = $S.Current
+    if (-not $S.Total.ContainsKey($path)) { $path = $S.Root }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($kid in $S.Children[$path]) {
+        if ($S.Total.ContainsKey($kid) -and $S.Total[$kid] -gt 0) {
+            $items.Add([pscustomobject]@{ Name = [IO.Path]::GetFileName($kid); Path = $kid; Size = [double]$S.Total[$kid] })
+        }
+    }
+    if ($S.Own[$path] -gt 0) {
+        $items.Add([pscustomobject]@{ Name = 'Файлы в этой папке'; Path = $null; Size = [double]$S.Own[$path] })
+    }
+    $items = @($items | Sort-Object Size -Descending | Select-Object -First 40)
+    if (-not $items.Count) {
+        DT $gfx 'В этой папке нет данных для карты' $F.Empty (Rect (Px 20) (Px 20) ($treemapPanel.ClientSize.Width - (Px 40)) (Px 40)) $C.Sub $TF_L
+        return
+    }
+    $gap = Px 4
+    $x = Px 8
+    $y = Px 8
+    $w = [Math]::Max(1, $treemapPanel.ClientSize.Width - (Px 16))
+    $h = [Math]::Max(1, $treemapPanel.ClientSize.Height - (Px 16))
+    $sum = [double](($items | Measure-Object Size -Sum).Sum)
+    $palette = @($C.Accent, $C.Folder, $C.Green, $C.Orange, (Rgb 105 145 210), (Rgb 150 115 190), (Rgb 70 160 160), (Rgb 190 120 100))
+    $remainingW = $w
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $it = $items[$i]
+        $rw = if ($i -eq $items.Count - 1) { $remainingW } else { [Math]::Max((Px 34), [int][Math]::Floor($w * $it.Size / $sum)) }
+        $rw = [Math]::Min($rw, $remainingW)
+        if ($rw -lt 1) { continue }
+        $r = Rect $x $y ([Math]::Max(1, $rw - $gap)) ($h - $gap)
+        Fill-Round $gfx $palette[$i % $palette.Count] $r.X $r.Y $r.Width $r.Height (Px 7)
+        if ($r.Width -gt (Px 80) -and $r.Height -gt (Px 42)) {
+            DT $gfx $it.Name $F.UiBold (Rect ($r.X + (Px 8)) ($r.Y + (Px 7)) ($r.Width - (Px 16)) (Px 24)) ([System.Drawing.Color]::White) $TF_L
+            DT $gfx (Fmt $it.Size) $F.Small (Rect ($r.X + (Px 8)) ($r.Y + (Px 31)) ($r.Width - (Px 16)) (Px 20)) ([System.Drawing.Color]::FromArgb(235,255,255,255)) $TF_L
+        }
+        $script:treemapHits += [pscustomobject]@{ Rect = $r; Path = $it.Path }
+        $x += $rw
+        $remainingW -= $rw
+        if ($remainingW -le 0) { break }
+    }
+}
+
+function Show-Treemap($S) {
+    if (-not $S) { return }
+    if (-not $S.Total.ContainsKey($S.Current)) { $S.Current = $S.Root }
+    $lblCrumb.Text = 'Карта диска'
+    $lblCrumbSub.Text = 'Нажми на прямоугольник папки, чтобы перейти внутрь  ·  ' + $S.Current
+    Set-Icon $icoUp ($S.Current -ne $S.Root)
+    Set-Icon $icoExplore $true
+    Show-Only $treemapPanel
+    $treemapPanel.Invalidate()
 }
 
 function Show-Folder([string]$path) {
@@ -1063,6 +1350,38 @@ function Get-FileSize($S, [string]$path) {
     $null
 }
 
+function Fill-Duplicates($S) {
+    if (-not $S) { return }
+    $lvDuplicates.BeginUpdate()
+    $lvDuplicates.Items.Clear()
+    $groups = @($S.Duplicates)
+    foreach ($group in $groups) {
+        $paths = @($group.Paths)
+        if (-not $paths.Count -or -not (Matches $paths[0])) { continue }
+        $it = New-Object System.Windows.Forms.ListViewItem($paths[0])
+        [void]$it.SubItems.Add((Fmt $group.Size))
+        [void]$it.SubItems.Add([string]$paths.Count)
+        [void]$it.SubItems.Add((Fmt ($group.Size * ($paths.Count - 1))))
+        $it.Tag = [pscustomobject]@{ Path = $paths[0]; File = $true; Glyph = $G.File; GlyphColor = $C.Sub; NameColor = $null; Paths = $paths }
+        [void]$lvDuplicates.Items.Add($it)
+    }
+    $lvDuplicates.EndUpdate()
+    Fit-LastColumn $lvDuplicates
+    $lblCrumb.Text = 'Поиск дубликатов'
+    $lblCrumbSub.Text = $S.Root
+    Set-Icon $icoUp $false
+    Set-Icon $icoExplore $false
+    if (-not $S.DuplicatesScanned) {
+        $lblDuplicatesStatus.Text = 'Файлы от 1 МБ сравниваются по SHA-256. Ничего не удаляется.'
+        $btnFindDuplicates.Text = 'Найти дубликаты'
+    } else {
+        $freed = [double](($groups | ForEach-Object { $_.Size * ($_.Paths.Count - 1) } | Measure-Object -Sum).Sum)
+        $lblDuplicatesStatus.Text = 'Групп: {0}  ·  Потенциально освобождается: {1}' -f $groups.Count, (Fmt $freed)
+        $btnFindDuplicates.Text = 'Пересканировать'
+    }
+    Show-Only $duplicatesPanel
+}
+
 function Fill-Tips($S) {
 
     $lvTips.BeginUpdate()
@@ -1111,8 +1430,13 @@ function Fill-Tips($S) {
 
 function Go-Up {
     $S = Get-Current
-    if ($script:scanning -or -not $S -or $script:view -ne 'folders' -or $S.Current -eq $S.Root) { return }
+    if ($script:scanning -or -not $S -or $script:view -notin @('folders','treemap') -or $S.Current -eq $S.Root) { return }
     $from = $S.Current
+    if ($script:view -eq 'treemap') {
+        $S.Current = $S.ParentOf[$from]
+        Show-Treemap $S
+        return
+    }
     Show-Folder $S.ParentOf[$from]
     foreach ($it in $lvFolders.Items) {
         if ($it.Tag.Path -eq $from) { $it.Selected = $true; $it.Focused = $true; $it.EnsureVisible(); break }
@@ -1326,11 +1650,24 @@ function Apply-Update {
         Start-Process $RepoUrl
         return
     }
+    $tempPath = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.DiskAnalyzer.update.{0}.tmp' -f [Guid]::NewGuid().ToString('N'))
+    $backupPath = Join-Path $env:TEMP ('DiskAnalyzer.backup.{0:yyyyMMdd-HHmmss}.bat' -f (Get-Date))
     try {
-        Copy-Item -LiteralPath $path -Destination (Join-Path $env:TEMP 'DiskAnalyzer.backup.bat') -Force
-        [IO.File]::WriteAllBytes($path, $u.Bytes)
+        # Сначала проверяем временный файл, не затрагивая рабочую копию.
+        [IO.File]::WriteAllBytes($tempPath, $u.Bytes)
+        $verifiedVersion = Read-RemoteVersion ([IO.File]::ReadAllBytes($tempPath))
+        if (-not $verifiedVersion -or $verifiedVersion -ne $u.Version) {
+            throw 'Проверка скачанного файла не пройдена: версия или заголовок не совпадают.'
+        }
+        Copy-Item -LiteralPath $path -Destination $backupPath -Force
+        # File.Replace выполняет замену в пределах одного тома и оставляет резервную копию.
+        [IO.File]::Replace($tempPath, $path, $null, $true)
     } catch {
-        Show-Message "Не получилось записать файл:`n$($_.Exception.Message)" 'Обновление' 'error' | Out-Null
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        Write-AppLog ('Update failed: ' + $_.Exception.ToString())
+        Show-Message "Не получилось безопасно установить обновление:`n$($_.Exception.Message)`n`nИсходный файл сохранён." 'Обновление' 'error' | Out-Null
         return
     }
     Start-App $false
@@ -1730,7 +2067,7 @@ $lb.add_DoubleClick({
 })
 
 $btnScan.add_Click({
-    if ($script:scanning) { $script:cancel = $true; return }
+    if ($script:scanning) { $script:cancel = $true; if ($script:scanShared) { $script:scanShared.Cancel = $true }; return }
     Safe { Start-Scan $script:sel }
 })
 
@@ -1771,6 +2108,9 @@ $lvFolders.add_KeyDown({
 $lvFiles.add_DoubleClick({
     if ($lvFiles.SelectedItems.Count) { Open-InExplorer $lvFiles.SelectedItems[0].Tag.Path -Select }
 })
+$lvDuplicates.add_DoubleClick({
+    if ($lvDuplicates.SelectedItems.Count) { Open-InExplorer $lvDuplicates.SelectedItems[0].Tag.Path -Select }
+})
 
 $menu.add_Opening({
     $lv = $menu.SourceControl
@@ -1810,7 +2150,7 @@ $form.add_KeyDown({
     }
 })
 
-$form.add_FormClosing({ $script:cancel = $true })
+$form.add_FormClosing({ $script:cancel = $true; if ($script:scanShared) { $script:scanShared.Cancel = $true } })
 $form.add_Shown({
     if ($script:settings.AutoUpdate) { Start-UpdateCheck $true }
     try { Unblock-File -LiteralPath $env:APP_PATH } catch {}   # чтобы Windows больше не спрашивала про скачанный файл

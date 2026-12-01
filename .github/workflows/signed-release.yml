@@ -1,0 +1,51 @@
+name: Signed release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  signed-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Validate source
+        shell: powershell
+        run: .\tests\Validate.ps1
+      - name: Sign release payload
+        shell: pwsh
+        env:
+          RSA_PRIVATE_KEY_XML: ${{ secrets.RSA_PRIVATE_KEY_XML }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RSA_PRIVATE_KEY_XML)) {
+            throw 'Missing RSA_PRIVATE_KEY_XML repository secret. Generate a key pair and configure the secret before publishing.'
+          }
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          try {
+            $rsa.FromXmlString($env:RSA_PRIVATE_KEY_XML)
+            $payload = [IO.File]::ReadAllBytes('DiskAnalyzer.bat')
+            $signature = $rsa.SignData($payload, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            [IO.File]::WriteAllText('DiskAnalyzer.bat.sig', [Convert]::ToBase64String($signature) + "`n", [Text.Encoding]::ASCII)
+          } finally {
+            $rsa.Dispose()
+          }
+      - name: Publish signed GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event.inputs.tag }}') { '${{ github.event.inputs.tag }}' } else { '${{ github.ref_name }}' }
+          gh release create $tag DiskAnalyzer.bat DiskAnalyzer.bat.sig --title $tag --generate-notes --verify-tag
