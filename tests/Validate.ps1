@@ -17,8 +17,8 @@ if ($errors.Count -gt 0) {
     throw "PowerShell syntax validation failed: $details"
 }
 
-if (-not $source.Contains('$AppVersion = ''1.3.4''')) {
-    throw 'Expected application version 1.3.4 was not found.'
+if (-not $source.Contains('$AppVersion = ''1.3.5''')) {
+    throw 'Expected application version 1.3.5 was not found.'
 }
 
 $requiredFunctions = @('Start-Scan', 'Read-RemoteVersion', 'Apply-Update', 'Export-Report')
@@ -49,6 +49,17 @@ if (-not $source.Contains('$script:scanTimer.Interval = 200') -or -not $source.C
 }
 if (-not $source.Contains('$script:scanShared.Cancel = $true')) {
     throw 'The background scan must receive cancellation requests.'
+}
+
+
+if (-not $source.Contains('public static string FileId(string path)') -or -not $source.Contains('GetFileInformationByHandle')) {
+    throw 'NTFS file identity lookup is missing.'
+}
+if (-not $source.Contains('HashSet[string]') -or -not $source.Contains('$hardLinksSkipped++')) {
+    throw 'Scanner must deduplicate repeated hard-link file IDs.'
+}
+if (-not $source.Contains('AnalizatorDisc\logs') -or -not $source.Contains('function Write-AppLog')) {
+    throw 'Application error logging is missing.'
 }
 
 Write-Host "Validated $resolved"
