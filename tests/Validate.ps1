@@ -17,8 +17,8 @@ if ($errors.Count -gt 0) {
     throw "PowerShell syntax validation failed: $details"
 }
 
-if (-not $source.Contains('$AppVersion = ''1.3.3''')) {
-    throw 'Expected application version 1.3.3 was not found.'
+if (-not $source.Contains('$AppVersion = ''1.3.4''')) {
+    throw 'Expected application version 1.3.4 was not found.'
 }
 
 $requiredFunctions = @('Start-Scan', 'Read-RemoteVersion', 'Apply-Update', 'Export-Report')
@@ -38,6 +38,17 @@ if (-not $source.Contains('[IO.File]::Replace($tempPath, $path')) {
 }
 if (-not $source.Contains('$enumerated++') -or -not $source.Contains('$enumerated % 500')) {
     throw 'Scanner must check cancellation while enumerating large directories.'
+}
+
+
+if (-not $source.Contains('[PowerShell]::Create()') -or -not $source.Contains('.BeginInvoke()')) {
+    throw 'Disk scanning must run asynchronously in a separate PowerShell runspace.'
+}
+if (-not $source.Contains('$script:scanTimer.Interval = 200') -or -not $source.Contains('EndInvoke($script:scanAsync)')) {
+    throw 'The UI timer must poll and collect the completed background scan.'
+}
+if (-not $source.Contains('$script:scanShared.Cancel = $true')) {
+    throw 'The background scan must receive cancellation requests.'
 }
 
 Write-Host "Validated $resolved"
