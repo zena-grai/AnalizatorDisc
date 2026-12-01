@@ -62,8 +62,36 @@ if (-not $source.Contains('AnalizatorDisc\logs') -or -not $source.Contains('func
     throw 'Application error logging is missing.'
 }
 
+
+# Compile the same embedded C# interop helpers used by the app.
+$nativeMatch = [regex]::Match($source, "(?s)-TypeDefinition\s+@'(.*?)'@")
+if (-not $nativeMatch.Success) { throw 'Embedded native helper source was not found.' }
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition $nativeMatch.Groups[1].Value
+if (-not ('Native' -as [type])) { throw 'Native helper class did not compile.' }
+
+# Verify that two NTFS hard links resolve to one file ID.
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('AnalizatorDisc-test-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($tempRoot)
+try {
+    $original = Join-Path $tempRoot 'original.bin'
+    $link = Join-Path $tempRoot 'linked.bin'
+    [IO.File]::WriteAllBytes($original, [byte[]](1, 2, 3, 4))
+    $args = '/c mklink /H "' + $link + '" "' + $original + '"'
+    $mklink = Start-Process -FilePath $env:ComSpec -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+    if ($mklink.ExitCode -ne 0) { throw 'Could not create NTFS hard-link test fixture.' }
+    $idOriginal = [Native]::FileId($original)
+    $idLink = [Native]::FileId($link)
+    if (-not $idOriginal -or $idOriginal -ne $idLink) {
+        throw 'NTFS hard links did not produce the same file identity.'
+    }
+} finally {
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "Validated $resolved"
 Write-Host "PowerShell syntax: OK"
 Write-Host "Required functions: OK"
 Write-Host "Updater safety checks: OK"
 Write-Host "Large-directory cancellation check: OK"
+Write-Host "NTFS hard-link identity: OK"
+Write-Host "Native C# helper compilation: OK"
