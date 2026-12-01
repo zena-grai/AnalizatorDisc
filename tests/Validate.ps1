@@ -4,16 +4,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $resolved = (Resolve-Path -LiteralPath $Path).Path
+# ParseInput is used instead of ParseFile so Windows PowerShell 5 reads the
+# UTF-8 source explicitly; ParseFile may interpret a BOM-less file as ANSI.
+$source = [IO.File]::ReadAllText($resolved, [Text.Encoding]::UTF8)
 $tokens = $null
 $errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$tokens, [ref]$errors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
 
 if ($errors.Count -gt 0) {
     $details = ($errors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join [Environment]::NewLine
     throw "PowerShell syntax validation failed: $details"
 }
 
-$source = [IO.File]::ReadAllText($resolved)
 if ($source -notmatch '(?m)^\$AppVersion\s*=\s*''\d+\.\d+\.\d+''\s*
     throw 'AppVersion must use a three-part numeric version.'
 }
