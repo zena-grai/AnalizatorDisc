@@ -1486,6 +1486,7 @@ function Apply-Update {
         if (Test-Path -LiteralPath $tempPath) {
             Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
         }
+        Write-AppLog ('Update failed: ' + $_.Exception.ToString())
         Show-Message "Не получилось безопасно установить обновление:`n$($_.Exception.Message)`n`nИсходный файл сохранён." 'Обновление' 'error' | Out-Null
         return
     }
